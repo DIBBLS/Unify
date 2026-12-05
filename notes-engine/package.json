@@ -4,7 +4,7 @@
   "description": "Unify Notes Creation Engine \u2014 Convert raw lecture notes into interactive Unify learning pages",
   "main": "server.js",
   "scripts": {
-    "start": "node init && node server.js",
+    "start": "node server.js",
     "test:render": "node scripts/test_render.js"
   },
   "dependencies": {
