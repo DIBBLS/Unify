@@ -11,10 +11,31 @@ import { BoxBoy } from '../../components/redesign/brand';
 import { TopicSlice } from '../../components/TopicSlice';
 import { MathPlain } from '../../components/MathText';
 import EoqQuiz from '../../components/EoqQuiz';
-import { NoteBuilder, blankNote, normalizeNote, extractJsonPayload } from './NoteBuilder';
+import { NoteBuilder, normalizeNote, extractJsonPayload, type BuilderFocus } from './NoteBuilder';
+import { placeMarkers } from '../../lib/markers';
+import { ReviewShell } from './review/ReviewShell';
+import { ReviewOverview } from './review/Overview';
+import { ReviewSection } from './review/SectionPage';
+import { ReviewStudentSection } from './review/StudentSection';
+import { ReviewAssessment } from './review/Assessment';
+import { PagedReview, type ReviewPage } from './review/PagedReview';
+import { PublishGate } from './review/Gate';
+import { TextSheet } from './review/TextSheet';
+import { FormulaSheet, type SymbolRow } from './review/FormulaSheet';
+import { QuestionSheet } from './review/QuestionSheet';
+import { AddBlockSheet } from './review/AddBlockSheet';
+import { SectionsSheet } from './review/SectionsSheet';
+import { FigureSheet } from './review/FigureSheet';
+import {
+  blankBlock, blockPosition, deleteCheckQuestion, getBlock, insertBlock,
+  moveSubtopic, addTopic as addSectionTopic, renameTopic,
+  setBlock, setCheckQuestion, setFormulaWithSymbols, symbolsAfter,
+} from './review/blocks';
+import { MinCourseCard, MinWeekGrid, MinSteps, MinBack, MinBuilding, MinFound, MinDiagrams, deriveDiagrams, buildDiagramPrompt } from './minimal';
+import { uploadDiagram } from '../../lib/storage';
 import { isOwnDiagram } from '../../lib/storage';
-import { noteGaps, gapsSummary, noteChecklist, hasFigure, type CheckGroup } from '../../lib/noteGaps';
-import { api, type Material } from '../../lib/api';
+import { hasFigure } from '../../lib/noteGaps';
+import { api } from '../../lib/api';
 import { localGreeting } from '../../lib/naija';
 import type { UnifyNote } from '../../types/note';
 import { describeError } from '../../lib/errors';
@@ -46,16 +67,37 @@ export default function StudioRoute() {
   const [meta, setMeta] = useState<Meta | null>(null);
   const [validation, setValidation] = useState<{ valid: boolean; errors?: unknown } | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
-  // Materials the lecturer or class rep shared for the chosen course.
-  const [mats, setMats] = useState<Material[]>([]);
   const [ticks, setTicks] = useState<boolean[]>([false, false, false, false]);
-  useEffect(() => {
-    const c = course.trim();
-    if (!c) { setMats([]); return; }
-    let cancelled = false;
-    api.materials(c).then((r) => { if (!cancelled) setMats(r.materials || []); }).catch(() => { if (!cancelled) setMats([]); });
-    return () => { cancelled = true; };
-  }, [course]);
+  // Paged review (design 5): overview → per-section pages → assessment,
+  // sitting between diagrams and the full edit block below.
+  const [review, setReview] = useState<null | { page: 'overview' | number | 'assessment' }>(null);
+  // Publish gate (design C): machine checks + contributor confirms.
+  const [gate, setGate] = useState(false);
+  // Post-publish handover: who can read it + lecturer-check state.
+  const [liveAudience, setLiveAudience] = useState('');
+  const [liveCheck, setLiveCheck] = useState<{ checked: boolean; by: string; at: string } | null>(null);
+  const [studentView, setStudentView] = useState(false);
+  // Review progress: kept check/assessment questions + explicitly reviewed
+  // (empty) sections. Persisted in the draft so a reload never eats it.
+  const [keptChecks, setKeptChecks] = useState<Record<string, boolean>>({});
+  const [reviewedTopics, setReviewedTopics] = useState<number[]>([]);
+  // Edit jumps to the edit block from a review page, and back again.
+  const reviewReturn = useRef<null | { page: 'overview' | number | 'assessment' }>(null);
+  // Block sheets (design 6.x): tap any block on a 5.x page to edit it here.
+  type SheetState =
+    | { kind: 'text'; ti: number; si: number; bi: number }
+    | { kind: 'formula'; ti: number; si: number; bi: number }
+    | { kind: 'question'; ti: number; si: number; qi: number }
+    | { kind: 'diagram'; ti: number; si: number; bi: number }
+    | { kind: 'add'; ti: number; si: number; index: number }
+    | { kind: 'sections' };
+  const [sheet, setSheet] = useState<SheetState | null>(null);
+  // Deep link target inside the editor (per-question Edit). Bumped on every
+  // jump so the editor remounts onto the right step.
+  const [editFocus, setEditFocus] = useState<null | (BuilderFocus & { n: number })>(null);
+  // A freshly converted note invalidates old review ticks (edits in the
+  // editor keep the same object, so they never reset it).
+  const reviewedNoteRef = useRef<UnifyNote | null>(null);
   const [convertHint, setConvertHint] = useState('');
   const [canRetryConvert, setCanRetryConvert] = useState(false);
   const [error, setErrorState] = useState('');
@@ -81,11 +123,20 @@ export default function StudioRoute() {
   // completed — together they project the in-flight part's share.
   const partPace = useRef(0);
   const lastPartAt = useRef(0);
+  // Auto week suggest: the week grid fills the next free week until the
+  // author taps a week themselves (or arrives with ?week=).
+  const weekTouched = useRef(false);
   // Review summaries: topics + quiz collapse to one-line summaries
   // (expand for the full preview). Long generations stop being a scroll.
   const [expandedTopic, setExpandedTopic] = useState<string | null>(null);
   const [showQuizPreview, setShowQuizPreview] = useState(false);
-  const [catalog, setCatalog] = useState<{ code: string; title: string }[]>([]);
+  const [catalog, setCatalog] = useState<{ code: string; title: string; staff: { name: string; avatar: string }[] }[]>([]);
+  // Minimal compose flow (set A): select → paste → building → found → diagrams.
+  const [sub, setSub] = useState<'select' | 'paste' | 'building' | 'found' | 'diagrams'>('select');
+  const [courseInfo, setCourseInfo] = useState<Record<string, { liveWeeks: number[]; matWeeks: number[]; matsIn: boolean }>>({});
+  const [fixing, setFixing] = useState(false);
+  const [figBusy, setFigBusy] = useState<string | null>(null);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [method, setMethod] = useState<'ai' | 'manual' | 'external'>('ai');
   const [editing, setEditing] = useState(false);
   const [formatPack, setFormatPack] = useState('');
@@ -122,9 +173,22 @@ export default function StudioRoute() {
       if (typeof d.title === 'string') setTitle(d.title);
       if (typeof d.subtitle === 'string') setSubtitle(d.subtitle);
       if (typeof d.tags === 'string') setTags(d.tags);
-      if (typeof d.raw === 'string') setRaw(d.raw.slice(0, 60000));
+      if (typeof d.raw === 'string') {
+        setRaw(d.raw.slice(0, 60000));
+        // Minimal flow pastes into one box: refill it from the old raw text.
+        setPasted(d.raw.slice(0, 300000));
+        if (!d.note && d.raw.trim()) setSub('paste');
+      }
       if (typeof d.method === 'string' && (['ai', 'manual', 'external'] as string[]).includes(d.method)) {
         setMethod(d.method as 'ai' | 'manual' | 'external');
+      }
+      if (d.keptChecks && typeof d.keptChecks === 'object') setKeptChecks(d.keptChecks as Record<string, boolean>);
+      if (Array.isArray(d.reviewedTopics)) setReviewedTopics((d.reviewedTopics as unknown[]).filter((n) => typeof n === 'number') as number[]);
+      if (d.step === 1 && d.note && typeof d.note === 'object') {
+        const rp = (d as Record<string, unknown>).reviewPage;
+        if (rp === 'overview' || rp === 'assessment' || (typeof rp === 'number' && Number.isInteger(rp) && rp >= 0)) {
+          setReview({ page: rp as 'overview' | number | 'assessment' });
+        }
       }
       if (d.note && typeof d.note === 'object') {
         const synced = normalizeNote(d.note);
@@ -158,14 +222,14 @@ export default function StudioRoute() {
         }
         localStorage.setItem(
           'unify.studio.draft.v1',
-          JSON.stringify({ course, week, title, subtitle, tags, raw: raw.slice(0, 60000), method, note, meta, step })
+          JSON.stringify({ course, week, title, subtitle, tags, raw: raw.slice(0, 60000), method, note, meta, step, keptChecks, reviewedTopics, reviewPage: review ? review.page : null })
         );
       } catch {
         // quota or private mode: session-only this time
       }
     }, 1000);
     return () => window.clearTimeout(t);
-  }, [course, week, title, subtitle, tags, raw, method, note, meta, step]);
+  }, [course, week, title, subtitle, tags, raw, method, note, meta, step, keptChecks, reviewedTopics, review]);
 
   const discardDraft = () => {
     try {
@@ -202,7 +266,7 @@ export default function StudioRoute() {
         const scoped = isContrib
           ? list.filter((c) => assigned.has((c.code || '').toUpperCase().trim()))
           : list;
-        setCatalog(scoped.map((c) => ({ code: c.code, title: c.title })));
+        setCatalog(scoped.map((c) => ({ code: c.code, title: c.title, staff: c.staff || [] })));
       } catch {
         // offline: manual input fallback below stays
       }
@@ -220,7 +284,7 @@ export default function StudioRoute() {
     const c = searchParams.get('course');
     const w = searchParams.get('week');
     if (c) setCourse(c.toUpperCase());
-    if (w && /^\d{1,2}$/.test(w)) setWeek(w);
+    if (w && /^\d{1,2}$/.test(w)) { setWeek(w); weekTouched.current = true; }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => {
@@ -260,13 +324,53 @@ export default function StudioRoute() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const suggestWeek = async () => {
+  // Live weeks + materials per assigned course for the minimal cards.
+  // One pass per course; failures leave that card on local data only.
+  // Also fills the selected course's weeks and auto-suggests the next free
+  // week until the author taps the grid (or arrives with ?week=).
+  useEffect(() => {
+    const codes = catalog.length > 0 ? catalog.map((c) => c.code) : course.trim() ? [course.trim().toUpperCase()] : [];
+    if (codes.length === 0) return;
+    let cancelled = false;
+    (async () => {
+      const entries = await Promise.all(
+        codes.slice(0, 6).map(async (code) => {
+          const [w, m] = await Promise.allSettled([api.courseWeeks(code), api.materials(code)]);
+          const liveWeeks = w.status === 'fulfilled' ? w.value.weeks.map((x) => x.week).sort((a, b) => a - b) : [];
+          const matWeeks = m.status === 'fulfilled' ? [...new Set((m.value.materials || []).map((x) => x.week))] : [];
+          return [code, { liveWeeks, matWeeks, matsIn: matWeeks.length > 0 }] as const;
+        })
+      );
+      if (cancelled) return;
+      const byCode: Record<string, { liveWeeks: number[]; matWeeks: number[]; matsIn: boolean }> = {};
+      for (const [code, info] of entries) byCode[code] = info;
+      setCourseInfo((prev) => ({ ...prev, ...byCode }));
+      const sel = course.trim().toUpperCase();
+      if (sel && byCode[sel]) {
+        setWeeks([]);
+        try {
+          const res = await api.courseWeeks(sel);
+          if (cancelled) return;
+          setWeeks(res.weeks);
+          if (!weekTouched.current) {
+            const max = res.weeks.reduce((mm, w) => Math.max(mm, w.week), 0);
+            setWeek(String(max + 1));
+          }
+        } catch {
+          // markers stay empty; the grid still works
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [catalog, course]);
+
+  const pickCourse = async (code: string) => {
+    setCourse(code);
     setError('');
-    const code = course.trim().toUpperCase();
-    if (!code) {
-      setError('Enter a course code first.');
-      return;
-    }
+    setWeeks([]);
     try {
       const res = await api.courseWeeks(code);
       setWeeks(res.weeks);
@@ -277,34 +381,101 @@ export default function StudioRoute() {
     }
   };
 
-  const convert = async () => {
+  // Shared poller for text conversion jobs: POST returns instantly, the
+  // client polls for real part progress. Returns the finished payload.
+  const pollConvertJob = async (jobId: string, total: number) => {
+    const deadline = Date.now() + 10 * 60000;
+    setConvertProg({ done: 0, total, model: '' });
+    const pollStart = Date.now();
+    let seenDone = 0;
+    let pollMisses = 0;
+    for (;;) {
+      if (Date.now() > deadline) throw new Error('Conversion is taking too long — the job may still finish; press Generate again in a minute.');
+      await new Promise((r) => setTimeout(r, 3000));
+      // A dropped connection mid-poll must not abandon a job that is still
+      // running on the server: retry a few times. A real failure comes back
+      // with an HTTP status and stops at once.
+      let st: Awaited<ReturnType<typeof api.convertStatus>>;
+      try {
+        st = await api.convertStatus(jobId);
+        pollMisses = 0;
+      } catch (e) {
+        if ((e as { status?: number })?.status || ++pollMisses > 4) throw e;
+        continue;
+      }
+      if (st.status === 'working') {
+        const d = Math.min(st.partsDone, total);
+        if (d > seenDone) {
+          // Record observed pace so the bar can project the part in flight.
+          partPace.current = (Date.now() - pollStart) / d;
+          lastPartAt.current = Date.now();
+          seenDone = d;
+        }
+        setConvertProg({ done: d, total, model: st.currentModel || '' });
+        setConvertHint(`Converting part ${Math.min(st.partsDone + 1, total)} of ${total}${st.currentModel ? ` · ${st.currentModel}` : ''}…`);
+        continue;
+      }
+      if (!st || st.status !== 'done') throw new Error('Conversion ended unexpectedly.');
+      return st;
+    }
+  };
+
+  // Minimal build: pasted AI JSON imports instantly; anything else converts
+  // as raw notes through the same job pipeline, then lands on Found.
+  const buildFromPaste = async () => {
     setError('');
     setConvertHint('');
     setCanRetryConvert(false);
     setWarnings([]);
-    if (!raw.trim()) {
-      setError('Paste your raw lecture notes first.');
+    const text = pasted.trim();
+    if (!text) {
+      setError('Paste what your AI gave you first.');
       return;
     }
     const weekNum = Number(week);
     const code = course.trim().toUpperCase();
     if (!code || !Number.isInteger(weekNum) || weekNum < 1) {
-      setError('Enter a course code and a valid week number.');
+      setError('Pick a course and week first.');
       return;
     }
-    // Large inputs split server-side into sequential parts — warn upfront
-    // so a long conversion never looks stuck.
-    const estParts = Math.min(3, Math.max(1, Math.ceil(raw.length / 20000)));
-    if (estParts > 1) {
-      setConvertHint(`Large input (~${raw.length.toLocaleString()} chars) — converting in ~${estParts} parts. Stay on this page; progress shows below.`);
-    }
-    // Start time so the loader can show a live elapsed clock.
+    setRaw(text.slice(0, 60000));
     setWorkStart(Date.now());
     partPace.current = 0;
     lastPartAt.current = 0;
-    setWorking(true);
     try {
-      // Async jobs: POST plans instantly, then poll for real part progress.
+      const extracted = extractJsonPayload(text);
+      if (extracted.ok) {
+        const rawJson = extracted.value as { topics?: unknown };
+        const clean = Array.isArray(rawJson?.topics) && rawJson.topics.length > 0 ? normalizeNote(extracted.value) : null;
+        if (clean) {
+          const synced = { ...clean, course: code, week: weekNum };
+          const { note: placed, placed: counts } = placeMarkers(synced);
+          const total = counts.diagrams + counts.equations + counts.questions;
+          setNote(placed);
+          setMeta({ course: code, week: weekNum, title: placed.title, subtitle: placed.subtitle });
+          if (total > 0) setSuccess(`Placed ${total} marked block${total === 1 ? '' : 's'} (${counts.diagrams} diagram${counts.diagrams === 1 ? '' : 's'}, ${counts.equations} equation${counts.equations === 1 ? '' : 's'}, ${counts.questions} question${counts.questions === 1 ? '' : 's'}).`);
+          try {
+            const res = await api.validateNote(synced);
+            setValidation(res);
+          } catch {
+            // validation offline; review still allowed
+          }
+          setEditing(false);
+          setFixing(false);
+          setSub('found');
+          return;
+        }
+      }
+      if (text.length > 60000) {
+        setError('That paste is too long for raw notes (60,000 chars) and is not AI JSON — split it or paste the JSON your AI returned.');
+        return;
+      }
+      const estParts = Math.min(3, Math.max(1, Math.ceil(text.length / 20000)));
+      if (estParts > 1) {
+        setConvertHint(`Large input (~${text.length.toLocaleString()} chars) — converting in ~${estParts} parts. Stay on this page.`);
+      }
+      setSub('building');
+      setWorking(true);
       const started = await api.convert({
         course: code,
         week: weekNum,
@@ -312,67 +483,98 @@ export default function StudioRoute() {
         subtitle: subtitle.trim() || undefined,
         tags: tags.split(',').map((t) => t.trim()).filter(Boolean),
         segmentationMode: mode,
-        rawNotesText: raw,
+        rawNotesText: text,
       });
       const total = Math.max(1, started.parts || 1);
-      const deadline = Date.now() + 10 * 60000;
-      setConvertProg({ done: 0, total, model: '' });
-      let res: Awaited<ReturnType<typeof api.convertStatus>> | null = null;
-      const pollStart = Date.now();
-      let seenDone = 0;
-      let pollMisses = 0;
-      for (;;) {
-        if (Date.now() > deadline) throw new Error('Conversion is taking too long — the job may still finish; press Generate again in a minute.');
-        await new Promise((r) => setTimeout(r, 3000));
-        // A dropped connection mid-poll must not abandon a job that is still
-        // running on the server: retry a few times. A real failure comes back
-        // with an HTTP status and stops at once.
-        let st: Awaited<ReturnType<typeof api.convertStatus>>;
-        try {
-          st = await api.convertStatus(started.jobId);
-          pollMisses = 0;
-        } catch (e) {
-          if ((e as { status?: number })?.status || ++pollMisses > 4) throw e;
-          continue;
-        }
-        if (st.status === 'working') {
-          const d = Math.min(st.partsDone, total);
-          if (d > seenDone) {
-            // Record observed pace so the bar can project the part in flight.
-            partPace.current = (Date.now() - pollStart) / d;
-            lastPartAt.current = Date.now();
-            seenDone = d;
-          }
-          setConvertProg({ done: d, total, model: st.currentModel || '' });
-          setConvertHint(`Converting part ${Math.min(st.partsDone + 1, total)} of ${total}${st.currentModel ? ` · ${st.currentModel}` : ''}…`);
-          continue;
-        }
-        res = st;
-        break;
-      }
-      if (!res || res.status !== 'done') throw new Error('Conversion ended unexpectedly.');
-      setNote(res.note as UnifyNote);
-      setMeta({ course: code, week: weekNum, title: title.trim(), subtitle: subtitle.trim() });
+      const res = await pollConvertJob(started.jobId, total);
+      const built = normalizeNote(res.note);
+      if (!built) throw new Error('The week came back unreadable — try pasting again.');
+      const { note: placed, placed: counts } = placeMarkers({ ...built, course: code, week: weekNum });
+      const placedTotal = counts.diagrams + counts.equations + counts.questions;
+      setNote(placed);
+      setMeta({ course: code, week: weekNum, title: title.trim() || placed.title, subtitle: subtitle.trim() || placed.subtitle });
       setValidation(res.validation);
       if (res.warnings?.length) setWarnings(res.warnings);
-      if (res.split) {
-        const made = (res.parts || []).map((p) => `part ${p.index} (${p.topics} topics, ${p.attempts} attempt${p.attempts === 1 ? '' : 's'})`).join(' + ');
-        setConvertHint(made ? `Converted in parts and merged: ${made}. Review before publishing.` : 'Converted in parts and merged. Review before publishing.');
-      } else {
-        setConvertHint('');
-      }
+      if (placedTotal > 0) setConvertHint(`Placed ${placedTotal} marked block${placedTotal === 1 ? '' : 's'} from your [BRACKET] markers.`);
       setEditing(false);
-      setStep(1);
+      setFixing(false);
+      setSub('found');
     } catch (err) {
       const hint = (err as { hint?: string })?.hint;
-      const code = (err as { code?: string })?.code;
+      const ecode = (err as { code?: string })?.code;
       setError(describeError(err, 'conversion that'));
       if (hint) setConvertHint(hint);
       // Retryable by design: rate limits, overloads, model failures.
       // Auth/key and oversize errors need a fix first, not a retry.
-      setCanRetryConvert(!code || !['BAD_KEY', 'INPUT_TOO_LARGE'].includes(code));
+      setCanRetryConvert(!ecode || !['BAD_KEY', 'INPUT_TOO_LARGE'].includes(ecode));
+      setSub('paste');
     } finally {
       setWorking(false);
+    }
+  };
+
+  // Save the in-progress paste, then leave for Home (draft restores it).
+  const leaveWithDraft = () => {
+    setError('');
+    try {
+      localStorage.setItem(
+        'unify.studio.draft.v1',
+        JSON.stringify({ course, week, title, subtitle, tags, raw: pasted.slice(0, 60000), method: 'external', note, meta, step: 0 })
+      );
+    } catch {
+      // quota or private mode: session-only this time
+    }
+    navigate('/home');
+  };
+
+  const copyDiagramPrompt = async () => {
+    if (!note) return;
+    setError('');
+    try {
+      const prompt = buildDiagramPrompt(note);
+      if (!navigator.clipboard?.writeText) throw new Error('clipboard unavailable');
+      await navigator.clipboard.writeText(prompt);
+      setCopiedPrompt(true);
+      setTimeout(() => setCopiedPrompt(false), 2500);
+    } catch {
+      setError('Copy failed — long-press the prompt text to copy it manually.');
+    }
+  };
+
+  const addDiagramImage = async (key: string, file: File) => {
+    if (!note || !meta) return;
+    const [ti, si, bi] = key.split(':').map(Number);
+    if (![ti, si, bi].every((n) => Number.isInteger(n))) return;
+    setFigBusy(key);
+    setError('');
+    try {
+      const up = await uploadDiagram(file, note.course || meta.course, note.week || meta.week);
+      if (!up.url) {
+        setError(up.error || 'Upload failed.');
+        return;
+      }
+      setNote((prev) => {
+        if (!prev) return prev;
+        const topics = prev.topics.map((t, x) => {
+          if (x !== ti) return t;
+          return {
+            ...t,
+            subtopics: t.subtopics.map((s, y) => {
+              if (y !== si) return s;
+              return {
+                ...s,
+                content: s.content.map((b, z) => (z === bi && b.type === 'diagram' ? { ...b, imageRef: up.url as string } : b)),
+              };
+            }),
+          };
+        });
+        return { ...prev, topics };
+      });
+      setValidation(null);
+    } catch {
+      setError('Upload failed. Check your connection and try again.');
+    } finally {
+      setFigBusy(null);
     }
   };
 
@@ -388,26 +590,7 @@ export default function StudioRoute() {
     }
   };
 
-  // Manual compose: start a blank note, or keep editing the current draft.
-  const startManual = () => {
-    setError('');
-    if (note) return;
-    const weekNum = Number(week);
-    const code = course.trim().toUpperCase();
-    if (!code || !Number.isInteger(weekNum) || weekNum < 1) {
-      setError('Pick a course and a valid week number first.');
-      return;
-    }
-    setNote({
-      ...blankNote(code, weekNum),
-      title: title.trim(),
-      subtitle: subtitle.trim(),
-      tags: tags.split(',').map((t) => t.trim()).filter(Boolean),
-    });
-  };
-
-  // Manual/external path into review: sync the selected course+week,
-  // validate once for guidance, then preview.
+  // Minimal flow continues into the existing review below.
   const goReview = async () => {
     if (!note) return;
     const weekNum = Number(week);
@@ -429,57 +612,13 @@ export default function StudioRoute() {
       // validation offline; publish still allowed
     }
     setEditing(false);
-    setStep(1);
-  };
-
-  // External-AI import: paste back whatever your own AI produced with our
-  // format pack, normalize defensively, then review like any other note.
-  const importPasted = async () => {
-    setError('');
-    setSuccess('');
-    if (!pasted.trim()) {
-      setError('Paste the AI output first.');
-      return;
+    if (reviewedNoteRef.current !== synced) {
+      reviewedNoteRef.current = synced;
+      setKeptChecks({});
+      setReviewedTopics([]);
     }
-    const extracted = extractJsonPayload(pasted);
-    if (!extracted.ok) {
-      setError(extracted.error);
-      return;
-    }
-    const raw = extracted.value as { topics?: unknown };
-    if (!Array.isArray(raw?.topics)) {
-      setError('JSON parsed, but it has no "topics" array — ask the AI to follow the format strictly.');
-      return;
-    }
-    if (raw.topics.length === 0) {
-      setError('JSON parsed, but "topics" is empty — ask the AI for at least 1 topic.');
-      return;
-    }
-    const clean = normalizeNote(extracted.value);
-    if (!clean) {
-      setError('JSON parsed, but the topics are unusable — check they have titles and content.');
-      return;
-    }
-    const weekNum = Number(week);
-    const code = course.trim().toUpperCase();
-    if (!code || !Number.isInteger(weekNum) || weekNum < 1) {
-      setError('Pick a course and a valid week number first.');
-      return;
-    }
-    const synced = { ...clean, course: code, week: weekNum };
-    setNote(synced);
-    setMeta({ course: code, week: weekNum, title: synced.title, subtitle: synced.subtitle });
-    try {
-      const res = await api.validateNote(synced);
-      setValidation(res);
-      const tCount = synced.topics.length;
-      const qCount = synced.eoq.questions.length;
-      if (!res.valid) setSuccess(`Imported (${tCount} topics, ${qCount} quiz Qs) — the checker found problems (listed below). Fix in Edit content or publish anyway.`);
-      else setSuccess(`Imported and valid (${tCount} topics, ${qCount} quiz Qs). Review below.`);
-    } catch {
-      setSuccess('Imported. Review below.');
-    }
-    setEditing(false);
+    setReview({ page: 'overview' });
+    setStudentView(false);
     setStep(1);
   };
 
@@ -525,9 +664,21 @@ export default function StudioRoute() {
           : tags ? `${res.course} · Week ${res.week} is live (${tags}). Old versions are kept.` : `${res.course} · Week ${res.week} is now live for students.`
       );
       setStep(2);
+      setGate(false);
       // "Next up" needs the real list of live weeks, not only what
       // "Suggest next free week" happened to load earlier.
       api.courseWeeks(meta.course).then((r) => setWeeks(r.weeks)).catch(() => { /* falls back to what we know */ });
+      // Handover context for the live screen: who can read it + whether a
+      // lecturer has checked it yet (best effort; never blocks the screen).
+      api.me().then((me) => {
+        const p = me.profile;
+        const who = [p?.level, p?.department].filter(Boolean).join(' ');
+        setLiveAudience(who || 'Students');
+      }).catch(() => { setLiveAudience('Students'); });
+      api.week(meta.course, meta.week).then(
+        (w) => setLiveCheck(w.lecturerCheck || null),
+        () => { setLiveCheck(null); }
+      );
       // Published: the saved draft has served its purpose.
       try {
         localStorage.removeItem('unify.studio.draft.v1');
@@ -555,6 +706,10 @@ export default function StudioRoute() {
   const reset = () => {
     setTicks([false, false, false, false]);
     setStep(0);
+    setSub('select');
+    setFixing(false);
+    setFigBusy(null);
+    setCopiedPrompt(false);
     setMethod('ai');
     setNote(null);
     setMeta(null);
@@ -568,6 +723,17 @@ export default function StudioRoute() {
     setConvertHint('');
     setCanRetryConvert(false);
     setOccupy(null);
+    setReview(null);
+    setGate(false);
+    setLiveAudience('');
+    setLiveCheck(null);
+    setStudentView(false);
+    setKeptChecks({});
+    setReviewedTopics([]);
+    reviewReturn.current = null;
+    reviewedNoteRef.current = null;
+    setEditFocus(null);
+    setSheet(null);
     discardDraft();
   };
 
@@ -619,7 +785,9 @@ export default function StudioRoute() {
     }
   };
 
-  if (working) {
+  // The minimal flow renders its own Building screen inline (sub covers it),
+  // so this legacy full-screen loader only handles the review-load path.
+  if (working && sub !== 'building') {
     // Start-to-finish %: completed parts + a smooth share of the in-flight
     // one (time since the last part landed vs the observed per-part pace),
     // so the bar always advances instead of stepping only when a part lands.
@@ -671,28 +839,23 @@ export default function StudioRoute() {
   } as const;
   const label = { fontSize: 12, fontWeight: 700 } as const;
 
-  // Review stays greyed out until every required field of the note is filled in.
-  const gaps = noteGaps(note, course, week);
-  const reviewReady = gaps.length === 0;
-
   return (
     <div style={{ maxWidth: 'var(--shell, 480px)', margin: '0 auto', padding: '20px 16px 100px' }}>
       <BackButton to="/home" />
-      <div className="eyebrow" style={{ marginTop: 4 }}>{localGreeting().text}</div>
-      <h1 className="display" style={{ fontSize: 30, lineHeight: 1.05, margin: '4px 0 0' }}>WRITE A WEEK.</h1>
-      <p style={{ margin: '6px 0 0', fontSize: 13, color: 'var(--text2)' }}>Pick the course and week, add your material, review, publish.</p>
+      <div className="stmin-eyebrow" style={{ marginTop: 4 }}>STUDIO</div>
+      <h1 className="stmin-h1">Write a week.</h1>
+      <p className="stmin-sub">Pick a course and week. Add your notes. Review. Publish.</p>
       <div role="tablist" aria-label="Steps" style={{ display: 'flex', gap: 4, padding: 4, borderRadius: 9999, background: 'var(--surface2)', border: '1px solid var(--border)', margin: '14px 0 20px' }}>
         {['Compose', 'Review', 'Live'].map((label, i) => {
           // The fill-everything-in gate is for notes written by hand. A generated or
           // imported note already passed review once, so going back never locks it out.
-          const canGo = i === 0 ? step === 1 : i === 1 ? step === 0 && !!note && !!meta && (method !== 'manual' || reviewReady) : false;
+          const canGo = i === 0 ? step === 1 : i === 1 ? step === 0 && !!note && !!meta : false;
           return (
             <button
               key={label}
               role="tab"
               aria-selected={i === step}
               disabled={i !== step && !canGo}
-              title={i === 1 && step === 0 && note && !reviewReady ? `Review unlocks when every field is filled in. Missing: ${gapsSummary(gaps, 4)}` : undefined}
               onClick={() => { if (canGo) { if (i === 0) setTicks([false, false, false, false]); setStep(i as 0 | 1); } }}
               style={{ flex: 1, minHeight: 40, borderRadius: 9999, border: 'none', fontWeight: 800, fontSize: 13, background: i === step ? '#0a0a0a' : 'transparent', color: i === step ? '#fff' : 'var(--text2)', opacity: i !== step && !canGo ? 0.55 : 1 }}
             >
@@ -729,7 +892,7 @@ export default function StudioRoute() {
           {convertHint}
           {canRetryConvert && !working && (
             <div style={{ marginTop: 8 }}>
-              <button onClick={convert} style={{ padding: '8px 18px', borderRadius: 9999, background: 'var(--u-amber)', color: 'var(--u-black)', border: 'none', borderBottom: '3px solid #c69a1a', fontWeight: 800, fontSize: 13 }}>
+              <button onClick={buildFromPaste} style={{ padding: '8px 18px', borderRadius: 9999, background: 'var(--u-amber)', color: 'var(--u-black)', border: 'none', borderBottom: '3px solid #c69a1a', fontWeight: 800, fontSize: 13 }}>
                 Retry conversion
               </button>
             </div>
@@ -748,196 +911,299 @@ export default function StudioRoute() {
       )}
 
       {step === 0 && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-          {/* The Pipeline is its own page, so the Studio never waits on every course's weeks and materials. */}
-          <Link to={ROUTES.studioPipeline} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, padding: 14, borderRadius: 12, background: 'var(--surface)', border: '1px solid var(--border)', color: 'var(--text)', textDecoration: 'none' }}>
-            <span>
-              <span style={{ display: 'block', fontWeight: 800, fontSize: 14 }}>Pipeline</span>
-              <span style={{ display: 'block', fontSize: 12, color: 'var(--text2)', marginTop: 2 }}>Every course you teach, week by week: what's published and what's ready to write</span>
-            </span>
-            <span aria-hidden="true" style={{ color: 'var(--text3)' }}>›</span>
-          </Link>
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <label style={{ ...label, flex: 1, minWidth: 140 }}>
-              Course
+        <div className="stmin-wrap">
+          {error && <div className="stmin-err" role="alert">{error}</div>}
+          {sub === 'select' && (
+            <>
               {catalog.length > 0 ? (
-                <Drop
-                  value={course}
-                  onChange={setCourse}
-                  label="Course"
-                  style={input}
-                  options={[
-                    ...(course && !catalog.some((c) => c.code === course) ? [{ value: course, label: course }] : []),
-                    ...catalog.map((c) => ({ value: c.code, label: `${c.code} — ${c.title}` })),
-                  ]}
-                />
-              ) : (
-                <input value={course} onChange={(e) => setCourse(e.target.value)} placeholder="Course code" style={input} />
-              )}
-            </label>
-            <label style={{ ...label, width: 100 }}>
-              Week
-              <input value={week} onChange={(e) => setWeek(e.target.value)} inputMode="numeric" placeholder="1" style={input} />
-            </label>
-          </div>
-          <button onClick={suggestWeek} style={{ padding: 10, background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 12, fontWeight: 700, fontSize: 13, color: 'var(--u-good)' }}>
-            Suggest next free week
-          </button>
-          {weeks.length > 0 && (
-            <div style={{ fontSize: 12, color: 'var(--text2)' }}>
-              Already live: {weeks.map((w) => `W${w.week}`).join(', ')}
-            </div>
-          )}
-          {mats.length > 0 && (
-            <div className="card" style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div className="eyebrow">From your lecturer and class rep</div>
-              {[...mats].sort((a, b) => Number(b.week === Number(week)) - Number(a.week === Number(week))).slice(0, 6).map((m) => (
-                <a key={m.id} href={m.url} target="_blank" rel="noopener noreferrer" style={{ display: 'flex', gap: 10, alignItems: 'center', textDecoration: 'none', color: 'var(--text)', minHeight: 44 }}>
-                  <FileText size={18} color="var(--u-good)" />
-                  <span style={{ flex: 1, minWidth: 0 }}>
-                    <span style={{ display: 'block', fontWeight: 700, fontSize: 14, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{m.title}</span>
-                    <span style={{ fontSize: 12, color: 'var(--text2)' }}>Week {m.week} · {m.type === 'past-paper' ? 'past paper' : m.type}</span>
-                  </span>
-                  <ExternalLink size={14} color="var(--text3)" />
-                </a>
-              ))}
-            </div>
-          )}
-          <div style={{ display: 'flex', gap: 6 }}>
-            {(['ai', 'manual', 'external'] as const).map((m) => (
-              <button
-                key={m}
-                onClick={() => { setMethod(m); setError(''); }}
-                style={{
-                  flex: 1,
-                  minHeight: 44,
-                  padding: '10px 8px',
-                  borderRadius: 14,
-                  border: `1px solid ${method === m ? '#0a0a0a' : 'var(--border)'}`,
-                  background: method === m ? '#0a0a0a' : 'var(--surface)',
-                  color: method === m ? '#fff' : 'var(--text)',
-                  fontWeight: 800,
-                  fontSize: 12,
-                  display: 'flex',
-                  gap: 6,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
-              >
-                {m === 'ai' ? <Sparkles size={14} /> : m === 'manual' ? <PenLine size={14} /> : <Bot size={14} />}
-                {m === 'ai' ? 'AI Generate' : m === 'manual' ? 'Manual' : 'External AI'}
-              </button>
-            ))}
-          </div>
-
-          {method === 'ai' && (
-            <>
-              <label style={label}>
-                Raw lecture notes
-                <textarea value={raw} onChange={(e) => setRaw(e.target.value.slice(0, 60000))} rows={10} placeholder="Paste messy lecture notes here…" style={{ ...input, resize: 'vertical' }} />
-                <span style={{ display: 'block', fontSize: 11, color: raw.length >= 60000 ? 'var(--u-red)' : 'var(--text3)', marginTop: 4, fontWeight: 700 }}>
-                  {raw.length.toLocaleString()} / 60,000 chars{raw.length >= 60000 ? ' — limit reached: split into classes or generate per topic' : ` · ~${Math.min(3, Math.max(1, Math.ceil((raw.length || 1) / 20000)))} part${Math.min(3, Math.max(1, Math.ceil((raw.length || 1) / 20000))) === 1 ? '' : 's'}`}
-                </span>
-              </label>
-              <details style={{ border: '1px solid var(--border)', borderRadius: 12, padding: '10px 14px' }}>
-                <summary style={{ fontSize: 13, fontWeight: 700, cursor: 'pointer' }}>Advanced (title, tags)</summary>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 12, marginTop: 12 }}>
-                  <label style={label}>
-                    Week title
-                    <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Energy Sources" style={input} />
-                  </label>
-                  <label style={label}>
-                    Subtitle
-                    <input value={subtitle} onChange={(e) => setSubtitle(e.target.value)} placeholder="One-line summary" style={input} />
-                  </label>
-                  <label style={label}>
-                    Tags (comma-separated)
-                    <input value={tags} onChange={(e) => setTags(e.target.value)} placeholder="Turbine, Density, Torque" style={input} />
-                  </label>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {catalog.map((c) => {
+                    const info = courseInfo[c.code];
+                    const live = info?.liveWeeks ?? [];
+                    const pending = (info?.matWeeks ?? []).filter((w) => !live.includes(w));
+                    const total = Math.max(1, live.length + pending.length);
+                    const next = Math.max(0, ...live, ...pending) + 1;
+                    const staff = c.staff?.[0];
+                    return (
+                      <MinCourseCard
+                        key={c.code}
+                        code={c.code}
+                        title={c.title}
+                        live={live.length}
+                        total={total}
+                        lecturer={staff?.name || ''}
+                        avatar={staff?.avatar || ''}
+                        selected={course.trim().toUpperCase() === c.code.toUpperCase()}
+                        onPick={() => { setCourse(c.code); weekTouched.current = false; setError(''); }}
+                      />
+                    );
+                  })}
                 </div>
-              </details>
-              <div role="radiogroup" aria-label="How should it split into topics?" style={{ border: '1px solid var(--border)', borderRadius: 12, overflow: 'hidden' }}>
-                <div style={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, color: 'var(--text3)', padding: '10px 14px 4px', textTransform: 'uppercase' }}>How should it split into topics?</div>
-                {MODES.map((m) => {
-                  const on = mode === m.id;
-                  return (
-                    <button
-                      key={m.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={on}
-                      onClick={() => setMode(m.id)}
-                      style={{ width: '100%', display: 'flex', gap: 12, alignItems: 'center', padding: '10px 14px', background: on ? 'var(--u-good-tint)' : 'var(--surface)', border: 'none', borderTop: '1px solid var(--border)', textAlign: 'left', color: 'var(--text)', cursor: 'pointer' }}
-                    >
-                      <span style={{ flex: 1, minWidth: 0 }}>
-                        <span style={{ display: 'block', fontWeight: 800, fontSize: 14 }}>{m.label}</span>
-                        <span style={{ display: 'block', fontSize: 12, color: 'var(--text2)' }}>{m.sub}</span>
-                      </span>
-                      <span aria-hidden style={{ width: 20, height: 20, borderRadius: 10, flexShrink: 0, boxSizing: 'border-box', border: on ? '6px solid var(--u-black)' : '1.5px solid var(--border)', background: '#fff' }} />
-                    </button>
-                  );
-                })}
-              </div>
-              <button onClick={convert} style={{ padding: 14, background: 'var(--u-amber)', color: 'var(--u-black)', border: 'none', borderBottom: '4px solid #c69a1a', borderRadius: 16, fontWeight: 800, fontSize: 16, display: 'flex', justifyContent: 'center', gap: 8, alignItems: 'center' }}>
-                Generate note <ArrowRight size={18} />
-              </button>
-            </>
-          )}
-
-          {method === 'manual' && (
-            <>
-              <div style={{ fontSize: 13, color: 'var(--text2)', background: 'var(--u-good-tint)', border: '1px solid var(--u-good)', borderRadius: 12, padding: 12 }}>
-                Compose the week yourself with guided forms — same format the AI produces, no JSON, no tokens spent.
-              </div>
-              {!note ? (
-                <button onClick={startManual} style={{ padding: 14, background: 'var(--u-amber)', color: 'var(--u-black)', border: 'none', borderBottom: '4px solid #c69a1a', borderRadius: 16, fontWeight: 800, fontSize: 16, display: 'flex', justifyContent: 'center', gap: 8, alignItems: 'center' }}>
-                  Start composing <ArrowRight size={18} />
-                </button>
               ) : (
-                <>
-                  <NoteBuilder note={note} onChange={setNote} />
-                  <button onClick={goReview} disabled={!reviewReady} aria-disabled={!reviewReady} style={{ opacity: reviewReady ? 1 : 0.45, filter: reviewReady ? undefined : 'grayscale(1)', cursor: reviewReady ? 'pointer' : 'not-allowed', padding: 14, background: 'var(--u-amber)', color: 'var(--u-black)', border: 'none', borderBottom: '4px solid #c69a1a', borderRadius: 16, fontWeight: 800, fontSize: 16, display: 'flex', justifyContent: 'center', gap: 8, alignItems: 'center' }}>
-                    Continue to review <ArrowRight size={18} />
-                  </button>
-                  {/* Live checklist: every section in a fixed order, ticked when complete,
-                  so finishing a topic never moves it or anything else on the list. */}
-                  <ReviewChecklist groups={noteChecklist(note, course, week)} />
-                </>
+                <label className="stmin-label">Course
+                  <input className="stmin-input" value={course} onChange={(e) => setCourse(e.target.value)} placeholder="Course code" />
+                </label>
               )}
+              <div>
+                <div className="stmin-rowtitle" style={{ marginBottom: 8 }}>Week</div>
+                <MinWeekGrid
+                  live={new Set(courseInfo[course.trim().toUpperCase()]?.liveWeeks ?? weeks.map((w) => w.week))}
+                  value={week}
+                  onChange={(w) => { weekTouched.current = true; setWeek(w); }}
+                />
+                <div className="stmin-muted" style={{ marginTop: 8 }}>
+                  {(courseInfo[course.trim().toUpperCase()]?.liveWeeks ?? weeks.map((w) => w.week)).includes(Number(week))
+                    ? `Week ${week} is live — publishing adds a new version.`
+                    : `Week ${week} is ready to write`}
+                </div>
+              </div>
+            </>
+          )}
+          {sub === 'select' && (
+            <>
+              <MinSteps
+                onCopy={() => void copyFormat()}
+                copied={copied}
+                copyBusy={formatLoading}
+                onNext={() => { if (!course.trim()) { setError('Pick a course first.'); return; } setError(''); setSub('paste'); }}
+              />
+              <div className="stmin-muted" style={{ textAlign: 'center' }}>2 courses per contributor. Drafts save automatically.</div>
             </>
           )}
 
-          {method === 'external' && (
+          {sub === 'paste' && (
             <>
-              <div style={{ fontSize: 13, color: 'var(--text2)', background: 'var(--u-good-tint)', border: '1px solid var(--u-good)', borderRadius: 12, padding: 12 }}>
-                Use your own AI (ChatGPT, Claude, Gemini app) and spend zero server tokens:
-                copy our format, paste it plus your raw notes into your AI, paste the JSON it returns below.
+              <MinBack onClick={() => setSub('select')} />
+              <div>
+                <div className="stmin-eyebrow">{course.trim().toUpperCase() || 'COURSE'} · WEEK {week || '–'}</div>
+                <h2 className="stmin-h1">Paste your notes.</h2>
+                <p className="stmin-sub">Paste the notes your AI gave you. Unify finds the headings, lists, diagrams, equations and checks.</p>
               </div>
-              <button onClick={copyFormat} disabled={formatLoading} style={{ padding: 12, background: 'var(--surface)', border: '1px solid var(--border)', borderBottom: '4px solid var(--border)', borderRadius: 12, fontWeight: 800, fontSize: 14, color: 'var(--u-good)', opacity: formatLoading ? 0.6 : 1 }}>
-                {formatLoading ? 'Loading format…' : copied ? 'Copied — paste it into your AI' : 'Copy AI format'}
-              </button>
-              {formatPack && (
-                <details style={{ border: '1px solid var(--border)', borderRadius: 12, padding: '10px 14px' }}>
-                  <summary style={{ fontSize: 13, fontWeight: 700, cursor: 'pointer' }}>View format text (manual copy)</summary>
-                  <pre style={{ whiteSpace: 'pre-wrap', fontSize: 11, background: 'var(--surface2)', padding: 10, borderRadius: 8, marginTop: 8, maxHeight: 240, overflow: 'auto' }}>{formatPack}</pre>
-                </details>
-              )}
-              <label style={label}>
-                AI output (JSON)
-                <textarea value={pasted} onChange={(e) => setPasted(e.target.value.slice(0, 300000))} rows={8} spellCheck={false} placeholder="Paste the JSON your AI returned…" style={{ ...input, resize: 'vertical', fontFamily: 'monospace', fontSize: 12 }} />
-                <span style={{ display: 'block', fontSize: 11, color: pasted.length >= 300000 ? 'var(--u-red)' : 'var(--text3)', marginTop: 4, fontWeight: 700 }}>
-                  {pasted.length.toLocaleString()} / 300,000 chars{pasted.length >= 300000 ? ' — limit reached: paste one week at a time' : ''}
+              <label className="stmin-label">Your AI notes
+                <textarea
+                  className="stmin-area"
+                  rows={10}
+                  value={pasted}
+                  onChange={(e) => setPasted(e.target.value.slice(0, 300000))}
+                  placeholder="Paste messy lecture notes here…"
+                />
+                <span className="stmin-muted" style={{ display: 'block', marginTop: 4 }}>
+                  {pasted.length.toLocaleString()} / 60,000 chars{pasted.length >= 60000 ? ' — over the raw-notes limit: only AI JSON this long can be imported' : ''}
                 </span>
               </label>
-              <button onClick={importPasted} style={{ padding: 14, background: 'var(--u-amber)', color: 'var(--u-black)', border: 'none', borderBottom: '4px solid #c69a1a', borderRadius: 16, fontWeight: 800, fontSize: 16, display: 'flex', justifyContent: 'center', gap: 8, alignItems: 'center' }}>
-                Import into review <ArrowRight size={18} />
+              <button type="button" className="stmin-cta" onClick={() => void buildFromPaste()}>
+                Build my note <ArrowRight size={18} aria-hidden="true" />
               </button>
+              <div className="stmin-muted">You&apos;ve read and understood these notes. You confirm that before publishing.</div>
+            </>
+          )}
+
+          {sub === 'building' && (
+            <>
+              <div>
+                <div className="stmin-eyebrow">{course.trim().toUpperCase()} · WEEK {week}</div>
+                <h2 className="stmin-h1">Building week {week}.</h2>
+                <p className="stmin-sub">About a minute. Your draft is saved, so you can leave and come back.</p>
+              </div>
+              <MinBuilding done={convertProg?.done ?? 0} total={convertProg?.total ?? 1} model={convertProg?.model ?? ''} />
+              <button type="button" className="stmin-ghost" style={{ justifyContent: 'center' }} onClick={leaveWithDraft}>Save draft and leave</button>
+            </>
+          )}
+
+          {sub === 'found' && note && meta && (
+            <>
+              <div>
+                <div className="stmin-eyebrow">{meta.course} · WEEK {meta.week}</div>
+                <h2 className="stmin-h1">Check what we found.</h2>
+                <p className="stmin-sub">Confirm each one before you move on. Fix anything that looks off.</p>
+              </div>
+              <MinFound
+                note={note}
+                onLooksRight={() => setSub('diagrams')}
+                onFixOne={() => setFixing(true)}
+                fixing={fixing}
+                onDoneFix={() => { setFixing(false); void revalidate(); }}
+                editor={fixing ? <NoteBuilder note={note} onChange={(n) => { setNote(n); setValidation(null); }} /> : null}
+              />
+              {!fixing && (
+                <button type="button" className="stmin-cta" onClick={() => setSub('diagrams')}>Continue to diagrams</button>
+              )}
+            </>
+          )}
+
+          {sub === 'diagrams' && note && meta && (
+            <>
+              <div>
+                <div className="stmin-eyebrow">{meta.course} · WEEK {meta.week}</div>
+                <h2 className="stmin-h1">
+                  {(() => { const n = deriveDiagrams(note).filter((f) => !f.hasFigure).length; return `${n} diagram${n === 1 ? '' : 's'} needed.`; })()}
+                </h2>
+                <p className="stmin-sub">Copy this prompt, give it to your AI app, and save each drawing it makes. Then add them back.</p>
+              </div>
+              <MinDiagrams
+                figs={deriveDiagrams(note)}
+                onCopyPrompt={() => void copyDiagramPrompt()}
+                copiedPrompt={copiedPrompt}
+                onAddImage={(key, file) => void addDiagramImage(key, file)}
+                busyKey={figBusy}
+                onContinue={() => void goReview()}
+              />
             </>
           )}
         </div>
       )}
 
-      {step === 1 && note && meta && (
+      {step === 1 && note && meta && review && !gate && (
+        <div>
+          <PagedReview
+            note={note}
+            course={meta.course}
+            week={meta.week}
+            page={review.page}
+            onPage={(p: ReviewPage) => setReview({ page: p })}
+            studentView={studentView}
+            onStudentView={setStudentView}
+            kept={keptChecks}
+            onKeep={(key) => setKeptChecks((k) => ({ ...k, [key]: !k[key] }))}
+            reviewedTopics={reviewedTopics}
+            onMarkReviewed={(ti) => setReviewedTopics((t) => (t.includes(ti) ? t : [...t, ti]))}
+            onEditTopic={() => {
+              reviewReturn.current = review;
+              setEditFocus((f) => ({ view: 'topics', ti: 0, sec: 'details', n: (f?.n || 0) + 1 }));
+              setReview(null);
+              setEditing(true);
+            }}
+            onOpenCheck={(ti, si, qi) => setSheet({ kind: 'question', ti, si, qi })}
+            onTapBlock={(ti, si, bi) => {
+              if (!note) return;
+              const b = getBlock(note, ti, si, bi);
+              if (!b) return;
+              if (b.type === 'paragraph' || b.type === 'bullets') setSheet({ kind: 'text', ti, si, bi });
+              else if (b.type === 'formula') setSheet({ kind: 'formula', ti, si, bi });
+              else if (b.type === 'diagram') setSheet({ kind: 'diagram', ti, si, bi });
+              else {
+                reviewReturn.current = review;
+                setEditFocus((f) => ({ view: 'topics', ti, sec: 'details', n: (f?.n || 0) + 1 }));
+                setReview(null);
+                setEditing(true);
+              }
+            }}
+            onAddBlock={(ti, si, index) => setSheet({ kind: 'add', ti, si, index })}
+            onEditEoq={() => {
+              reviewReturn.current = review;
+              setEditFocus((f) => ({ view: 'quiz', n: (f?.n || 0) + 1 }));
+              setReview(null);
+              setEditing(true);
+            }}
+            onPublish={() => setGate(true)}
+            publishing={publishing}
+          />
+        </div>
+      )}
+
+      {step === 1 && note && meta && gate && (
+        <PublishGate
+          note={note}
+          course={meta.course}
+          week={meta.week}
+          valid={validation ? validation.valid : null}
+          publishing={publishing}
+          onBack={() => setGate(false)}
+          onPublish={() => void publish()}
+        />
+      )}
+
+      {step === 1 && note && meta && review && sheet && (() => {
+        const close = () => setSheet(null);
+        if (sheet.kind === 'sections') {
+          return (
+            <SectionsSheet
+              note={note}
+              onRenameTopic={(ti, title) => setNote(renameTopic(note, ti, title))}
+              onMoveSubtopic={(fromTi, si, toTi) => setNote(moveSubtopic(note, fromTi, si, toTi))}
+              onAddTopic={() => setNote(addSectionTopic(note, `Section ${note.topics.length + 1}`))}
+              onCancel={close}
+            />
+          );
+        }
+        if (sheet.kind === 'add') {
+          const { ti, si, index } = sheet;
+          return (
+            <AddBlockSheet
+              onPick={(t) => {
+                const b = blankBlock(t === 'insight' ? 'insight' : t === 'bullets' ? 'bullets' : t === 'formula' ? 'formula' : t === 'diagram' ? 'diagram' : t === 'workedExample' ? 'workedExample' : 'paragraph');
+                setNote(insertBlock(note, ti, si, index, b));
+                const nb = getBlock(insertBlock(note, ti, si, index, b), ti, si, index);
+                if (!nb) { close(); return; }
+                if (nb.type === 'diagram') setSheet({ kind: 'diagram', ti, si, bi: index });
+                else if (nb.type === 'formula') setSheet({ kind: 'formula', ti, si, bi: index });
+                else setSheet({ kind: 'text', ti, si, bi: index });
+              }}
+              onCancel={close}
+            />
+          );
+        }
+        if (sheet.kind === 'question') {
+          const { ti, si, qi } = sheet;
+          const q = note.topics[ti]?.subtopics[si]?.miniCheck.questions[qi];
+          if (!q) return null;
+          const sub = note.topics[ti]?.subtopics[si];
+          return (
+            <QuestionSheet
+              question={q}
+              banner={`Section check · ${sub?.number || ''} · Q${qi + 1}`}
+              onSave={(nq) => setNote(setCheckQuestion(note, ti, si, qi, nq))}
+              onDelete={() => { setNote(deleteCheckQuestion(note, ti, si, qi)); close(); }}
+              onCancel={close}
+            />
+          );
+        }
+        const { ti, si, bi } = sheet;
+        const pos = blockPosition(note, ti, si, bi);
+        if (sheet.kind === 'diagram') {
+          const fig = deriveDiagrams(note).find((f) => f.key === `${ti}:${si}:${bi}`);
+          if (!fig) return null;
+          return (
+            <FigureSheet
+              fig={fig}
+              course={meta.course}
+              week={meta.week}
+              onUse={(url) => { const b = getBlock(note, ti, si, bi); if (b && b.type === 'diagram') setNote(setBlock(note, ti, si, bi, { ...b, imageRef: url })); close(); }}
+              onCancel={close}
+            />
+          );
+        }
+        const b = getBlock(note, ti, si, bi);
+        if (!b) return null;
+        if (sheet.kind === 'formula' && b.type === 'formula') {
+          return (
+            <FormulaSheet
+              block={b}
+              symbols={symbolsAfter(note, ti, si, bi)}
+              banner={pos.banner}
+              preview={pos.preview}
+              onSave={(nb, symbols) => setNote(setFormulaWithSymbols(note, ti, si, bi, nb, symbols))}
+              onConfirm={close}
+              onCancel={close}
+            />
+          );
+        }
+        if ((b.type === 'paragraph' || b.type === 'bullets')) {
+          return (
+            <TextSheet
+              block={b}
+              banner={pos.banner}
+              preview={pos.preview}
+              onSave={(nb) => setNote(setBlock(note, ti, si, bi, nb))}
+              onInsertFormula={() => { setNote(insertBlock(note, ti, si, bi + 1, blankBlock('formula'))); setSheet({ kind: 'formula', ti, si, bi: bi + 1 }); }}
+              onCancel={close}
+            />
+          );
+        }
+        return null;
+      })()}
+
+      {step === 1 && note && meta && !review && (
         <div>
           <div style={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 12, padding: 16, marginBottom: 16 }}>
             <div style={{ fontSize: 10, letterSpacing: 2, color: 'var(--u-good)', fontWeight: 700, textTransform: 'uppercase' }}>
@@ -1000,7 +1266,21 @@ export default function StudioRoute() {
               );
             })()}
             <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
-              <button onClick={() => { setEditing((v) => !v); }} style={{ flex: 1, padding: 10, background: editing ? 'var(--u-amber)' : 'var(--surface)', color: editing ? 'var(--u-black)' : 'var(--u-good)', border: '1px solid var(--border)', borderBottom: '4px solid var(--border)', borderRadius: 12, fontWeight: 800, fontSize: 13 }}>
+              {reviewReturn.current && (
+                <button
+                  onClick={() => {
+                    const back = reviewReturn.current;
+                    reviewReturn.current = null;
+                    setEditing(false);
+                    setEditFocus(null);
+                    if (back) setReview(back);
+                  }}
+                  style={{ flex: 1, padding: 10, background: 'var(--u-green)', color: '#0a0a0a', border: 'none', borderRadius: 12, fontWeight: 800, fontSize: 13 }}
+                >
+                  ← Review pages
+                </button>
+              )}
+              <button onClick={() => { setEditFocus(null); setEditing((v) => !v); }} style={{ flex: 1, padding: 10, background: editing ? 'var(--u-amber)' : 'var(--surface)', color: editing ? 'var(--u-black)' : 'var(--u-good)', border: '1px solid var(--border)', borderBottom: '4px solid var(--border)', borderRadius: 12, fontWeight: 800, fontSize: 13 }}>
                 {editing ? 'Done editing' : 'Edit content'}
               </button>
               {!editing && (
@@ -1011,7 +1291,7 @@ export default function StudioRoute() {
             </div>
           </div>
           {editing ? (
-            <NoteBuilder note={note} onChange={(n) => { setNote(n); setValidation(null); }} />
+            <NoteBuilder key={editFocus ? `focus-${editFocus.n}` : 'edit'} note={note} initialStep={editFocus} onChange={(n) => { setNote(n); setValidation(null); }} />
           ) : (
             <>
               <div style={{ maxWidth: 640, margin: '0 auto' }}>
@@ -1195,7 +1475,13 @@ export default function StudioRoute() {
         <div style={{ textAlign: 'center', padding: '24px 0' }}>
           <BoxBoy pose="cheer" width={170} />
           <h2 className="display" style={{ fontSize: 40, lineHeight: 1, marginTop: 12 }}>{`WEEK ${meta?.week ?? week ?? ''}`}<br />IS LIVE.</h2>
-          <p style={{ fontSize: 13, color: 'var(--text2)', margin: '8px 0 20px' }}>Students taking {meta?.course || course} can read it now. Find it under your level and course, and on your Home.</p>
+          <p style={{ fontSize: 13, color: 'var(--text2)', margin: '8px 0 20px' }}>{liveAudience ? `${liveAudience} can read ${meta?.course || course}, Week ${meta?.week ?? week} now.` : `Students taking ${meta?.course || course} can read it now.`}</p>
+          {liveCheck && !liveCheck.checked && (
+            <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', textAlign: 'left', padding: 12, borderRadius: 12, background: 'var(--u-warn-tint)', color: 'var(--u-warn-ink)', fontSize: 13, marginBottom: 12 }}>
+              <span aria-hidden="true" style={{ flexShrink: 0 }}>🕒</span>
+              <span>A yellow clock stays on the note until the lecturer checks it. Students can already read it.</span>
+            </div>
+          )}
           {(() => {
             // C06 "Next up": the next week of this course nobody has published yet.
             const done = new Set([...weeks.map((w) => w.week), Number(meta?.week ?? week)]);
@@ -1203,61 +1489,24 @@ export default function StudioRoute() {
             const c = meta?.course || course;
             if (!next || !c) return null;
             return (
-              <div style={{ textAlign: 'left', background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 12, padding: 14, marginBottom: 12 }}>
-                <div style={{ fontSize: 11, fontWeight: 800, letterSpacing: 1, color: 'var(--text2)' }}>NEXT UP</div>
-                <div style={{ fontWeight: 800, fontSize: 15, marginTop: 2 }}>{c} · Week {next}</div>
-                <button onClick={() => { reset(); setCourse(c); setWeek(String(next)); }} style={{ marginTop: 8, padding: '8px 14px', borderRadius: 9999, background: 'var(--u-amber)', color: 'var(--u-black)', border: 'none', borderBottom: '3px solid #c69a1a', fontWeight: 800, fontSize: 12 }}>
-                  Start Week {next}
-                </button>
-              </div>
+              <button onClick={() => { reset(); setCourse(c); setWeek(String(next)); }} className="btn btn--amber btn--block">
+                Write Week {next} →
+              </button>
             );
           })()}
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button onClick={reset} style={{ flex: 1, padding: 14, background: 'var(--surface)', color: 'var(--text)', border: '1px solid var(--border)', borderBottom: '4px solid var(--border)', borderRadius: 16, fontWeight: 800 }}>
-              Author another
+          <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
+            <button
+              onClick={() => { if (meta?.course && meta?.week) navigate(ROUTES.week(meta.course, meta.week)); }}
+              style={{ flex: 1, padding: 14, background: 'var(--surface)', color: 'var(--text)', border: '1px solid var(--border)', borderBottom: '4px solid var(--border)', borderRadius: 16, fontWeight: 800 }}
+            >
+              👁 See it as a student
             </button>
-            <button onClick={() => navigate('/home')} style={{ flex: 1, padding: 14, background: 'var(--u-amber)', color: 'var(--u-black)', border: 'none', borderBottom: '4px solid #c69a1a', borderRadius: 16, fontWeight: 800 }}>
-              Done
+            <button onClick={() => { reset(); }} style={{ flex: 1, padding: 14, background: 'var(--surface)', color: 'var(--text)', border: '1px solid var(--border)', borderBottom: '4px solid var(--border)', borderRadius: 16, fontWeight: 800 }}>
+              Back to Studio
             </button>
           </div>
         </div>
       )}
-    </div>
-  );
-}
-
-// What is done and what is left before Review, section by section.
-function ReviewChecklist({ groups }: { groups: CheckGroup[] }) {
-  const left = groups.reduce((n, g) => n + g.missing.length, 0);
-  const doneGroups = groups.filter((g) => g.missing.length === 0).length;
-  const strip = (m: string) => m.replace(/^(Part \d+ )?Topic \d+(: | · )/, '');
-  return (
-    <div role="status" aria-live="polite" style={{ fontSize: 13, color: left ? 'var(--u-warn-ink)' : 'var(--u-good)', background: left ? 'var(--u-warn-tint)' : 'var(--u-good-tint)', border: `1px solid ${left ? '#fde68a' : 'var(--u-good)'}`, borderRadius: 12, padding: 12 }}>
-      <div style={{ fontWeight: 800, marginBottom: 8, display: 'flex', gap: 8, alignItems: 'baseline', flexWrap: 'wrap' }}>
-        <span style={{ flex: 1 }}>{left ? `${left} thing${left === 1 ? '' : 's'} left before review` : 'Everything is filled in. Review is open.'}</span>
-        <span style={{ fontSize: 12, fontWeight: 700 }}>{doneGroups} of {groups.length} sections done</span>
-      </div>
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-        {groups.map((g) => {
-          const ok = g.missing.length === 0;
-          return (
-            <div key={g.key} style={{ background: 'var(--surface)', borderRadius: 10, padding: '8px 10px', border: '1px solid var(--border)' }}>
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                <span aria-hidden="true" style={{ width: 20, height: 20, borderRadius: 6, flexShrink: 0, display: 'grid', placeItems: 'center', background: ok ? 'var(--u-good)' : 'transparent', border: ok ? 'none' : '2px solid var(--border)', color: 'var(--u-on-good)' }}>
-                  {ok && <Check size={13} />}
-                </span>
-                <span style={{ flex: 1, minWidth: 0, fontWeight: 700, color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{g.label}</span>
-                <span style={{ fontSize: 12, fontWeight: 800, color: ok ? 'var(--u-good)' : 'var(--u-warn-ink)', whiteSpace: 'nowrap' }}>{ok ? 'Complete' : `${g.missing.length} left`}</span>
-              </div>
-              {!ok && (
-                <ul style={{ margin: '6px 0 0', paddingLeft: 36, display: 'flex', flexDirection: 'column', gap: 2, color: 'var(--text2)' }}>
-                  {g.missing.map((m, i) => <li key={i}>{strip(m)}</li>)}
-                </ul>
-              )}
-            </div>
-          );
-        })}
-      </div>
     </div>
   );
 }
